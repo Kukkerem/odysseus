@@ -1,8 +1,37 @@
 # tests/test_calendar_oauth_route.py
 """Google CalDAV OAuth authorize/callback routes (routes/calendar_routes.py)."""
+import json
 from unittest import mock
 
 import pytest
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    """Per-user prefs in a temp PREFS_FILE. Account writes go through the real
+    transactional store (``_mutate_for_user``), which a dict mock of
+    ``_load_for_user``/``_save_for_user`` would never see."""
+    import routes.prefs_routes as prefs_routes
+    prefs_file = tmp_path / "user_prefs.json"
+    prefs_file.write_text(json.dumps({"_users": {}}), encoding="utf-8")
+    monkeypatch.setattr(prefs_routes, "PREFS_FILE", str(prefs_file))
+
+    class _Store:
+        def _read(self):
+            return json.loads(prefs_file.read_text(encoding="utf-8"))
+
+        def __contains__(self, user):
+            return user in self._read()["_users"]
+
+        def __getitem__(self, user):
+            return self._read()["_users"][user]
+
+        def __setitem__(self, user, prefs):
+            data = self._read()
+            data["_users"][user] = prefs
+            prefs_file.write_text(json.dumps(data), encoding="utf-8")
+
+    return _Store()
 
 
 def _route(path, method="GET"):
@@ -37,15 +66,10 @@ async def test_authorize_redirects_to_google_consent_with_calendar_scope(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_callback_valid_state_creates_oauth_account_with_encrypted_tokens(monkeypatch):
+async def test_callback_valid_state_creates_oauth_account_with_encrypted_tokens(monkeypatch, store):
     from routes.email_helpers import make_oauth_state
     from src.secret_storage import decrypt as _dec
 
-    store = {}
-    monkeypatch.setattr("routes.prefs_routes._load_for_user",
-                        lambda o=None: dict(store.get(o, {})))
-    monkeypatch.setattr("routes.prefs_routes._save_for_user",
-                        lambda o, p: store.__setitem__(o, p))
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "cid")
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "secret")
 
@@ -72,15 +96,12 @@ async def test_callback_valid_state_creates_oauth_account_with_encrypted_tokens(
 
 
 @pytest.mark.asyncio
-async def test_callback_tampered_state_writes_nothing(monkeypatch):
-    saved = {"called": False}
-    monkeypatch.setattr("routes.prefs_routes._save_for_user",
-                        lambda o, p: saved.__setitem__("called", True))
+async def test_callback_tampered_state_writes_nothing(store):
     callback = _route("/api/calendar/oauth/google/callback")
     resp = await callback(code="4/secret", state="not-valid", error=None, request=_FakeRequest())
     assert "calendar_oauth_error=invalid_state" in _loc(resp)
     assert "4/secret" not in _loc(resp)
-    assert saved["called"] is False
+    assert "alice" not in store
 
 
 @pytest.mark.asyncio
@@ -212,12 +233,9 @@ async def test_test_connection_oauth_expired_token_says_reconnect(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_add_and_update_round_trip_read_only(monkeypatch):
+async def test_add_and_update_round_trip_read_only(monkeypatch, store):
     """read_only is persisted by add, surfaced by list, and toggled by PUT."""
-    store = {}
     monkeypatch.setattr("routes.calendar_routes._require_user", lambda req: "alice", raising=False)
-    monkeypatch.setattr("routes.prefs_routes._load_for_user", lambda o=None: dict(store.get(o, {})))
-    monkeypatch.setattr("routes.prefs_routes._save_for_user", lambda o, p: store.__setitem__(o, p))
     monkeypatch.setattr("src.caldav_sync.validate_caldav_url", lambda u: u)
 
     add = _route("/api/calendar/config/accounts", "POST")
@@ -238,12 +256,9 @@ async def test_add_and_update_round_trip_read_only(monkeypatch):
 # --- Bring-your-own per-account OAuth client ---
 
 @pytest.mark.asyncio
-async def test_add_oauth_draft_encrypts_secret_and_defers_url(monkeypatch):
+async def test_add_oauth_draft_encrypts_secret_and_defers_url(monkeypatch, store):
     from src.secret_storage import decrypt as _dec
-    store = {}
     monkeypatch.setattr("routes.calendar_routes._require_user", lambda req: "alice", raising=False)
-    monkeypatch.setattr("routes.prefs_routes._load_for_user", lambda o=None: dict(store.get(o, {})))
-    monkeypatch.setattr("routes.prefs_routes._save_for_user", lambda o, p: store.__setitem__(o, p))
     add = _route("/api/calendar/config/accounts", "POST")
     created = await add(request=_BodyRequest({
         "auth_mode": "oauth", "label": "Personal",
@@ -258,12 +273,9 @@ async def test_add_oauth_draft_encrypts_secret_and_defers_url(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_add_oauth_draft_parses_client_json(monkeypatch):
+async def test_add_oauth_draft_parses_client_json(monkeypatch, store):
     from src.secret_storage import decrypt as _dec
-    store = {}
     monkeypatch.setattr("routes.calendar_routes._require_user", lambda req: "alice", raising=False)
-    monkeypatch.setattr("routes.prefs_routes._load_for_user", lambda o=None: dict(store.get(o, {})))
-    monkeypatch.setattr("routes.prefs_routes._save_for_user", lambda o, p: store.__setitem__(o, p))
     add = _route("/api/calendar/config/accounts", "POST")
     await add(request=_BodyRequest({
         "auth_mode": "oauth",
@@ -329,15 +341,13 @@ async def test_authorize_unknown_account_id_404(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_callback_byo_account_uses_its_client_and_updates_in_place(monkeypatch):
+async def test_callback_byo_account_uses_its_client_and_updates_in_place(monkeypatch, store):
     from routes.email_helpers import make_oauth_state
     from src.secret_storage import encrypt as _enc, decrypt as _dec
     draft = {"id": "byo-1", "label": "My Work", "auth_mode": "oauth", "oauth_provider": "google",
              "oauth_client_id": "acc-cid", "oauth_client_secret": _enc("acc-sec"),
              "url": "", "username": "", "password": "", "read_only": False}
-    store = {"alice": {"caldav_accounts": [draft]}}
-    monkeypatch.setattr("routes.prefs_routes._load_for_user", lambda o=None: dict(store.get(o, {})))
-    monkeypatch.setattr("routes.prefs_routes._save_for_user", lambda o, p: store.__setitem__(o, p))
+    store["alice"] = {"caldav_accounts": [draft]}
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "env-cid")     # differs — must not be used
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "env-sec")
     seen = {}
@@ -368,14 +378,12 @@ async def test_callback_byo_account_uses_its_client_and_updates_in_place(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_update_changes_client_creds(monkeypatch):
+async def test_update_changes_client_creds(monkeypatch, store):
     from src.secret_storage import encrypt as _enc, decrypt as _dec
     draft = {"id": "byo-1", "auth_mode": "oauth", "oauth_provider": "google",
              "oauth_client_id": "old-id", "oauth_client_secret": _enc("old-sec")}
-    store = {"alice": {"caldav_accounts": [draft]}}
+    store["alice"] = {"caldav_accounts": [draft]}
     monkeypatch.setattr("routes.calendar_routes._require_user", lambda req: "alice", raising=False)
-    monkeypatch.setattr("routes.prefs_routes._load_for_user", lambda o=None: dict(store.get(o, {})))
-    monkeypatch.setattr("routes.prefs_routes._save_for_user", lambda o, p: store.__setitem__(o, p))
     upd = _route("/api/calendar/config/accounts/{account_id}", "PUT")
     await upd(account_id="byo-1", request=_BodyRequest({
         "oauth_client_id": "new-id", "oauth_client_secret": "new-sec"}))

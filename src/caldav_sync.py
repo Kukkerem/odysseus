@@ -164,27 +164,6 @@ def _to_utc_naive(dt):
     return datetime(dt.year, dt.month, dt.day), True
 
 
-def _extract_tzid(dtstart_prop):
-    """IANA zone name of a DTSTART property when it carried a TZID.
-
-    icalendar resolves the TZID (and any embedded VTIMEZONE) to a ZoneInfo,
-    so the resolved ``.key`` is the reliable IANA name; fall back to the raw
-    TZID parameter. Returns None for naive/floating or date-only values so
-    those rows keep the legacy naive-UTC expansion.
-    """
-    dt = getattr(dtstart_prop, "dt", None)
-    if not isinstance(dt, datetime) or dt.tzinfo is None:
-        return None
-    key = getattr(dt.tzinfo, "key", None) or getattr(dt.tzinfo, "zone", None)
-    if key:
-        return str(key)
-    try:
-        tzid = dtstart_prop.params.get("TZID")
-    except Exception:
-        tzid = None
-    return str(tzid) if tzid else None
-
-
 def _event_fields_from_component(comp):
     """Extract the CalendarEvent column values from one VEVENT component.
 
@@ -208,7 +187,7 @@ def _event_fields_from_component(comp):
     # source wrote DTEND equal to DTSTART) would be stored zero-duration and
     # silently dropped by the list_events overlap filter. Clamp to a positive
     # span. Lazy import: routes.calendar_routes imports this module at load time.
-    from routes.calendar_routes import _ensure_positive_duration
+    from routes.calendar_routes import _ensure_positive_duration, _source_tzid
     end_dt = _ensure_positive_duration(start_dt, end_dt, all_day)
 
     # is_utc reflects whether the source carried a TZ we converted from.
@@ -223,7 +202,7 @@ def _event_fields_from_component(comp):
         "dtend": end_dt,
         "all_day": all_day,
         "is_utc": row_is_utc,
-        "tzid": _extract_tzid(dtstart_p),
+        "tzid": None if all_day else _source_tzid(dtstart_p.dt),
         "summary": str(comp.get("summary", "")),
         "description": str(comp.get("description", "")),
         "location": str(comp.get("location", "")),
@@ -847,11 +826,28 @@ def _pending_writeback_uids(owner: str) -> tuple[list[str], list[str]]:
         db.close()
 
 
+def _extract_caldav_accounts(prefs: dict) -> list:
+    """Extract caldav accounts from a preference dictionary, migrating legacy caldav if present."""
+    if "caldav_accounts" in prefs:
+        return list(prefs.get("caldav_accounts") or [])
+    legacy = prefs.get("caldav", {}) or {}
+    if legacy.get("url"):
+        import uuid as _uuid
+        return [{
+            "id": str(_uuid.uuid4()),
+            "label": "CalDAV",
+            "url": legacy["url"],
+            "username": legacy.get("username", ""),
+            "password": legacy.get("password", ""),
+        }]
+    return []
+
+
 def _load_caldav_accounts(owner: str) -> list:
     """Return the list of CalDAV accounts for *owner*, auto-migrating the legacy
     single-account ``caldav`` key to the new ``caldav_accounts`` list on first call.
 
-    The save step is best-effort: if ``_save_for_user`` is unavailable (e.g. in a
+    The save step is best-effort: if ``_mutate_for_user`` is unavailable (e.g. in a
     test with a minimal prefs mock) the migrated accounts are still returned; the
     next real call will just re-run the cheap migration again.
     """
@@ -863,23 +859,40 @@ def _load_caldav_accounts(owner: str) -> list:
         return list(prefs["caldav_accounts"] or [])
     # Migrate legacy single-account config to the list format.
     legacy = prefs.get("caldav", {}) or {}
-    if legacy.get("url"):
-        accounts = [{
-            "id": str(_uuid.uuid4()),
-            "label": "CalDAV",
-            "url": legacy["url"],
-            "username": legacy.get("username", ""),
-            "password": legacy.get("password", ""),
-        }]
-        prefs["caldav_accounts"] = accounts
-        prefs.pop("caldav", None)
-        try:
-            from routes.prefs_routes import _save_for_user
-            _save_for_user(owner, prefs)
-        except (ImportError, AttributeError):
-            pass  # best-effort; next call re-migrates from the still-present legacy key
-        return accounts
-    return []
+    if not legacy.get("url"):
+        return []
+
+    def _migrate(user_prefs: dict) -> list:
+        # Re-check under the transaction lock: if caldav_accounts was already
+        # written (e.g. by a concurrent add or migration), preserve and return it.
+        if "caldav_accounts" in user_prefs:
+            return list(user_prefs["caldav_accounts"] or [])
+        cur_legacy = user_prefs.get("caldav", {}) or {}
+        if cur_legacy.get("url"):
+            accounts = [{
+                "id": str(_uuid.uuid4()),
+                "label": "CalDAV",
+                "url": cur_legacy["url"],
+                "username": cur_legacy.get("username", ""),
+                "password": cur_legacy.get("password", ""),
+            }]
+            user_prefs["caldav_accounts"] = accounts
+            user_prefs.pop("caldav", None)
+            return accounts
+        return []
+
+    try:
+        from routes.prefs_routes import _mutate_for_user
+        return _mutate_for_user(owner, _migrate)
+    except (ImportError, AttributeError):
+        pass  # best-effort; next call re-migrates from the still-present legacy key
+    return [{
+        "id": str(_uuid.uuid4()),
+        "label": "CalDAV",
+        "url": legacy["url"],
+        "username": legacy.get("username", ""),
+        "password": legacy.get("password", ""),
+    }]
 
 # Refresh slightly before expiry so an in-flight sync doesn't race the cutoff.
 _TOKEN_EXPIRY_SKEW_SECONDS = 60
