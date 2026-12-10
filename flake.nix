@@ -33,7 +33,9 @@
               pkgs.cmake # native/source builds — parity with the Dockerfile
               pkgs.pkg-config
               pkgs.tmux # Cookbook background downloads/serves
-              pkgs.openssh # Cookbook remote-server tests, setup, probes
+              # No pkgs.openssh: ssh (Cookbook remote-server tests, git push)
+              # comes from the host, whose ~/.ssh/config can use options and
+              # key types this lock's older openssh rejects as a parse error.
             ];
 
             # Prebuilt (manylinux) wheels — numpy, onnxruntime via fastembed,
